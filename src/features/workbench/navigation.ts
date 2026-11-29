@@ -80,8 +80,13 @@ export async function openArticleList(
 ): Promise<void> {
   const normalized = host.normalizeFolderPath(folderPath);
   host.workbenchFolderPath = normalized;
-  const leaf = host.app.workspace.getLeavesOfType("file-explorer")[0]
+  const leaves = host.app.workspace.getLeavesOfType(ARTICLE_LIST_VIEW_TYPE);
+  const leaf = leaves[0]
+    ?? host.app.workspace.getLeavesOfType("file-explorer")[0]
     ?? host.app.workspace.getLeftLeaf(true);
+  for (const extra of leaves.slice(1)) {
+    extra.detach();
+  }
   if (!leaf) {
     new Notice("Novel View：无法打开文章列表。");
     return;

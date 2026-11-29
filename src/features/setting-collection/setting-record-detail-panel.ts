@@ -41,11 +41,18 @@ export class SettingRecordDetailPanel {
       return;
     }
     if (window.matchMedia("(max-width: 700px)").matches) {
+      const editor = document.querySelector<HTMLElement>(".novelview-editor-view");
+      const editorRect = editor?.getBoundingClientRect();
+      const left = editorRect ? Math.max(8, editorRect.left + 8) : 8;
+      const top = editorRect ? Math.max(8, editorRect.top + 8) : 56;
+      const width = editorRect
+        ? Math.max(280, editorRect.width - 16)
+        : window.innerWidth - 16;
       this.root.setCssProps({
-        left: "8px",
-        top: "56px",
+        left: `${Math.round(left)}px`,
+        top: `${Math.round(top)}px`,
         right: "auto",
-        width: "calc(100vw - 16px)",
+        width: `${Math.round(width)}px`,
       });
       this.positioned = true;
       return;

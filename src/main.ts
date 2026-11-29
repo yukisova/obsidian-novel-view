@@ -3,6 +3,7 @@ import {
   Plugin,
   Menu,
   Notice,
+  Platform,
   TAbstractFile,
   TFile,
   TFolder,
@@ -258,6 +259,9 @@ import {
   openSettingKeywordRecord as openSettingKeywordRecordAsync,
   refreshSettingKeywordIndex as refreshSettingKeywordIndexAsync,
 } from "./features/setting-keywords/index";
+import { SettingRecordDetailPanel } from "./features/setting-collection/setting-record-detail-panel";
+import { parseSettingIcon } from "./core/model/setting-icons";
+import type { SettingKeywordEntry } from "./core/model/setting-collection";
 import {
   exportChapterTargets as exportChapterTargetsAsync,
   exportNovelGroup as exportNovelGroupAsync,
@@ -300,6 +304,7 @@ export default class NovelViewPlugin extends Plugin {
   readonly chapterMetaCache = new Map<string, ChapterMeta>();
   settingKeywordEntries: import("./core/model/setting-collection").SettingKeywordEntry[] = [];
   private readonly settingKeywordTooltip = new SettingKeywordTooltipController(this);
+  private settingKeywordDetailPanel: SettingRecordDetailPanel | null = null;
   readonly articleUndoStack: Array<() => Promise<void>> = [];
   readonly novelConfigs = new Map<string, NovelConfig>();
   searchPanelV2: SearchPanelV2 | null = null;
@@ -629,9 +634,6 @@ export default class NovelViewPlugin extends Plugin {
       const active = leaf?.view;
       if (active instanceof NovelEditorView) {
         active.activate();
-        if (!active.isDarkRoomActive()) {
-          this.ensureArticleInfoView();
-        }
         if (performance.now() >= this.finderNavigationUntil) {
           this.searchPanelV2?.refreshForActiveEditor();
         }
@@ -663,6 +665,11 @@ export default class NovelViewPlugin extends Plugin {
   /** 布局就绪后的清理与初始化。 */
   private registerStartupHooks(): void {
     this.app.workspace.onLayoutReady(() => {
+      for (const leaf of this.app.workspace.getLeavesOfType(
+        ARTICLE_INFO_VIEW_TYPE,
+      )) {
+        leaf.detach();
+      }
       for (const type of [
         "novelview-graph-editor",
         "novelview-branch-editor",
@@ -781,27 +788,6 @@ export default class NovelViewPlugin extends Plugin {
     this.registerDomEvent(activeDocument, "click", (event) => {
       this.handleSettingGroupFolderClickFallback(event);
     }, true);
-    this.registerDomEvent(activeDocument, "mouseover", (event) => {
-      const target = (event.target as HTMLElement | null)?.closest<HTMLElement>(
-        ".novelview-setting-keyword",
-      );
-      if (target) {
-        this.settingKeywordTooltip.show(target);
-      }
-    });
-    this.registerDomEvent(activeDocument, "mouseout", (event) => {
-      const target = (event.target as HTMLElement | null)?.closest<HTMLElement>(
-        ".novelview-setting-keyword",
-      );
-      if (!target) {
-        return;
-      }
-      const related = event.relatedTarget as Node | null;
-      if (this.settingKeywordTooltip.contains(related)) {
-        return;
-      }
-      this.settingKeywordTooltip.scheduleHide();
-    });
     this.registerDomEvent(activeDocument, "scroll", () => this.settingKeywordTooltip.hide(), true);
     this.registerDomEvent(activeDocument, "dragstart", (event) => {
       if (!(event.target as HTMLElement | null)?.closest(".novelview-article-list-view")) {
@@ -899,6 +885,8 @@ export default class NovelViewPlugin extends Plugin {
   onunload(): void {
     this.unloaded = true;
     this.settingKeywordTooltip.hide();
+    this.settingKeywordDetailPanel?.close();
+    this.settingKeywordDetailPanel = null;
     this.clearArticleDrag();
     this.folderDecorationObserver?.disconnect();
     this.folderDecorationObserver = null;
@@ -975,8 +963,75 @@ export default class NovelViewPlugin extends Plugin {
   registerCommands(): void {}
 
   /** 返回设定关键词缓存列表。 */
-  get allSettingKeywords(): import("./core/model/setting-collection").SettingKeywordEntry[] {
+  get allSettingKeywords(): SettingKeywordEntry[] {
     return this.settingKeywordEntries;
+  }
+
+  /** 点击正文关键词时显示关键词卡片 */
+  showSettingKeywordCard(target: HTMLElement): void {
+    this.settingKeywordTooltip.show(target);
+  }
+
+  /** 在 MainArea 显示关键词记录的详细卡片 */
+  async openSettingRecordDetail(entry: SettingKeywordEntry): Promise<void> {
+    const current = this.getLastActiveMarkdownFile();
+    const root = current
+      ? this.findNovelGroupRoot(
+        this.normalizeFolderPath(current.parent?.path ?? "/"),
+      )
+      : null;
+    let record = {
+      keyword: entry.keyword,
+      content: entry.content,
+      fields: [],
+      marks: [],
+    } as import("./core/model/setting-collection").SettingCollectionEntry;
+    if (root) {
+      const groupFolder = this.settingGroupsForNovel(root).find(
+        (folder) => this.settingGroupNameFromFolder(folder) === entry.group,
+      );
+      if (groupFolder) {
+        const index = await this.readSettingCollectionIndex(groupFolder.path);
+        const tag = index[entry.group]?.find((item) => item.tag === entry.tag);
+        const found = tag?.contain.find(
+          (item) => item.keyword === entry.keyword,
+        );
+        if (found) {
+          record = found;
+        }
+      }
+    }
+    const details = root
+      ? this.getSettingRecordDetailFiles(root, entry.group, entry.keyword)
+      : [];
+    this.settingKeywordDetailPanel?.close();
+    const panel = new SettingRecordDetailPanel();
+    this.settingKeywordDetailPanel = panel;
+    panel.show({
+      groupName: entry.group,
+      tagName: entry.tag,
+      entry: record,
+      detailFiles: details,
+      detailLabel: (file) => this.getSettingRecordDetailLabel(entry.keyword, file),
+      iconUrl: (icon) => {
+        const parsed = parseSettingIcon(icon);
+        if (!parsed || parsed.kind !== "image") {
+          return null;
+        }
+        const file = this.app.vault.getAbstractFileByPath(parsed.value);
+        return file instanceof TFile ? this.app.vault.getResourcePath(file) : null;
+      },
+      onEdit: null,
+      openFile: (file) => {
+        void this.app.workspace.getLeaf(false).openFile(file);
+      },
+    });
+    const width = 440;
+    const height = Math.min(560, window.innerHeight - 80);
+    panel.setPosition(
+      Math.max(8, (window.innerWidth - width) / 2),
+      Math.max(8, (window.innerHeight - height) / 2),
+    );
   }
 
   /** 覆盖写入设定关键词缓存列表。 */
@@ -1071,6 +1126,13 @@ export default class NovelViewPlugin extends Plugin {
   ensureArticleInfoView(): void {
     const existing = this.app.workspace.getLeavesOfType(ARTICLE_INFO_VIEW_TYPE)[0];
     if (existing) {
+      if (Platform.isMobile) {
+        const view = existing.view;
+        if (view instanceof ArticleInfoView) {
+          view.refreshNow();
+        }
+        return;
+      }
       void this.app.workspace.revealLeaf(existing);
       return;
     }
@@ -1079,10 +1141,20 @@ export default class NovelViewPlugin extends Plugin {
     if (!leaf) {
       return;
     }
+    const mobile = Platform.isMobile;
     void leaf.setViewState({
       type: ARTICLE_INFO_VIEW_TYPE,
-      active: true,
-    }).then(() => this.app.workspace.revealLeaf(leaf));
+      active: !mobile,
+    }).then(() => {
+      if (mobile) {
+        const view = leaf.view;
+        if (view instanceof ArticleInfoView) {
+          view.refreshNow();
+        }
+        return;
+      }
+      void this.app.workspace.revealLeaf(leaf);
+    });
   }
 
   /** 转发到设定集模块打开模式设置面板。 */

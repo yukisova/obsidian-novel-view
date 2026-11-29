@@ -1,7 +1,9 @@
 import {
   ItemView,
   Menu,
+  Modal,
   Notice,
+  Platform,
   TFile,
   setIcon,
   type WorkspaceLeaf,
@@ -74,11 +76,17 @@ import {
 } from "../../editor/pending-block";
 import type NovelViewPlugin from "../../main";
 import {
+  loadArticleSummary,
   loadFootnoteNotes,
+  saveArticleSummary,
   saveFootnoteNote,
   type ArticleInfoSnapshot,
 } from "../article-info/model";
 import { countNovelCharacters } from "../../core/text/status";
+import {
+  CHAPTER_STATUS_LABELS,
+  readChapterStatus,
+} from "../../core/model/chapter-status";
 
 export const NOVEL_EDITOR_VIEW_TYPE = "novelview-editor";
 
@@ -429,6 +437,50 @@ const proseDecorationExtension = ViewPlugin.fromClass(ProseDecorationPlugin, {
   decorations: (plugin) => plugin.decorations,
 });
 
+class ArticleSummaryModal extends Modal {
+  constructor(
+    app: import("obsidian").App,
+    private readonly summary: string,
+    private readonly onSave: (value: string) => void,
+  ) {
+    super(app);
+  }
+
+  override onOpen(): void {
+    this.titleEl.setText("章节内容梗概");
+    this.contentEl.empty();
+    const textarea = this.contentEl.createEl("textarea", {
+      cls: "novelview-summary-modal-textarea",
+      attr: {
+        placeholder: "填写本章内容梗概…",
+        "aria-label": "章节内容梗概",
+      },
+    });
+    textarea.value = this.summary;
+    const actions = this.contentEl.createDiv({
+      cls: "novelview-summary-modal-actions",
+    });
+    actions.createEl("button", {
+      text: "取消",
+      attr: { type: "button" },
+    }).addEventListener("click", () => this.close());
+    const save = actions.createEl("button", {
+      cls: "mod-cta",
+      text: "保存",
+      attr: { type: "button" },
+    });
+    save.addEventListener("click", () => {
+      this.onSave(textarea.value);
+      this.close();
+    });
+    window.setTimeout(() => textarea.focus(), 0);
+  }
+
+  override onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
 export class NovelEditorView extends ItemView {
   private readonly plugin: NovelViewPlugin;
   private filePath = "";
@@ -436,8 +488,17 @@ export class NovelEditorView extends ItemView {
   private editorView: EditorView | null = null;
   private editorHost: HTMLElement | null = null;
   private chapterTitleEl: HTMLElement | null = null;
+  private commandBarEl: HTMLElement | null = null;
+  private commandKeyboardButton: HTMLButtonElement | null = null;
+  private statusBarEl: HTMLElement | null = null;
+  private statusWordEl: HTMLElement | null = null;
+  private statusStateEl: HTMLElement | null = null;
+  private selectionHandleStart: HTMLElement | null = null;
+  private selectionHandleEnd: HTMLElement | null = null;
+  private lastMobileCursor = 0;
   private tocEl: HTMLElement | null = null;
   private tocList: HTMLElement | null = null;
+  private tocSections: Array<{ line: number; label: string; color?: PendingColor }> = [];
   private tocTimer: number | null = null;
   private tocHovered = false;
   private pendingButton: HTMLButtonElement | null = null;
@@ -472,10 +533,59 @@ export class NovelEditorView extends ItemView {
       window.innerHeight - viewport.height - viewport.offsetTop,
     );
     const mobile = window.matchMedia("(max-width: 700px)").matches;
-    this.contentEl.toggleClass(
-      "is-mobile-keyboard",
-      mobile && keyboardHeight > 100,
-    );
+    const keyboardOpen = mobile && keyboardHeight > 100;
+    this.contentEl.toggleClass("is-mobile-keyboard", keyboardOpen);
+    this.scheduleEditorMeasure();
+    if (keyboardOpen && this.editorView?.hasFocus) {
+      const head = this.editorView.state.selection.main.head;
+      this.editorView.dispatch({
+        effects: EditorView.scrollIntoView(head, { y: "nearest" }),
+      });
+    }
+  };
+  private readonly handleMobileEditorFocus = (): void => {
+    if (!window.matchMedia("(max-width: 700px)").matches) {
+      return;
+    }
+    this.contentEl.addClass("is-mobile-keyboard");
+    this.scheduleEditorMeasure();
+    this.updateCommandBar();
+    this.updateSelectionHandles();
+    const fallbackCursor = this.lastMobileCursor
+      || this.readSavedCursor()
+      || 0;
+    window.setTimeout(() => {
+      const view = this.editorView;
+      if (!view || !view.hasFocus) {
+        return;
+      }
+      const domSelection = window.getSelection();
+      const text = domSelection?.toString() ?? "";
+      const allSelected = view.state.doc.length > 10
+        && text.length >= view.state.doc.length - 10;
+      if (allSelected) {
+        view.dispatch({
+          selection: {
+            anchor: Math.min(fallbackCursor, view.state.doc.length),
+          },
+        });
+      }
+    }, 40);
+    window.requestAnimationFrame(() => {
+      const view = this.editorView;
+      if (!view) {
+        return;
+      }
+      view.requestMeasure();
+      view.dispatch({
+        effects: EditorView.scrollIntoView(view.state.selection.main.head, {
+          y: "center",
+        }),
+      });
+    });
+  };
+  private readonly handleMobileEditorBlur = (): void => {
+    this.contentEl.removeClass("is-mobile-keyboard");
   };
   private saveChain: Promise<void> = Promise.resolve();
   private outlineMarksTimer: number | null = null;
@@ -603,6 +713,13 @@ export class NovelEditorView extends ItemView {
         this.plugin.openModeSettings(settingsButton);
       },
     );
+    toolbar.addClass("novelview-editor-header-toolbar");
+    const toolbarActions = this.containerEl.querySelector<HTMLElement>(".view-actions");
+    if (toolbarActions) {
+      toolbarActions.prepend(toolbar);
+    } else {
+      this.contentEl.prepend(toolbar);
+    }
     const modeBar = this.contentEl.createDiv({
       cls: "novelview-editor-mode-bar",
     });
@@ -620,6 +737,7 @@ export class NovelEditorView extends ItemView {
       "纯粹模式：只显示主编辑区",
       () => this.togglePureMode(),
     );
+    this.pureButton.addClass("novelview-editor-pure-button");
     this.darkRoomButton = this.addToolbarButton(
       modeBar,
       "moon",
@@ -636,6 +754,49 @@ export class NovelEditorView extends ItemView {
         void this.toggleSeamlessMode();
       },
     );
+    this.commandBarEl = this.contentEl.createDiv({
+      cls: "novelview-editor-command-bar",
+    });
+    this.commandKeyboardButton = this.commandBarEl.createEl("button", {
+      cls: "novelview-editor-command-keyboard",
+      attr: {
+        type: "button",
+        "aria-label": "收起键盘",
+        title: "收起键盘",
+      },
+    });
+    setIcon(this.commandKeyboardButton, "chevron-down");
+    this.commandKeyboardButton.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    this.commandKeyboardButton.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.editorView?.contentDOM.blur();
+    });
+    this.statusBarEl = this.contentEl.createDiv({
+      cls: "novelview-editor-toolbar novelview-editor-statusbar",
+      attr: {
+        role: "button",
+        tabindex: "0",
+        title: "编辑章节内容梗概",
+      },
+    });
+    this.statusWordEl = this.statusBarEl.createSpan({
+      cls: "novelview-editor-status-word",
+    });
+    this.statusStateEl = this.statusBarEl.createSpan({
+      cls: "novelview-editor-status-state",
+    });
+    const editSummary = (): void => this.openSummaryEditor();
+    this.statusBarEl.addEventListener("click", editSummary);
+    this.statusBarEl.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        editSummary();
+      }
+    });
     this.chapterTitleEl = this.contentEl.createDiv({
       cls: "novelview-editor-title is-editable",
       attr: {
@@ -661,33 +822,58 @@ export class NovelEditorView extends ItemView {
     });
     this.editorHost = this.contentEl.createDiv({ cls: "novelview-editor-host" });
     this.tocEl = this.contentEl.createDiv({ cls: "novelview-editor-toc" });
-    const collapsed = this.tocEl.createDiv({
-      cls: "novelview-editor-toc-collapsed",
+    const tocCollapse = this.tocEl.createEl("button", {
+      cls: "novelview-editor-toc-collapse",
+      attr: {
+        type: "button",
+        "aria-label": "收起目录",
+        title: "收起目录",
+      },
     });
-    for (let index = 0; index < 3; index += 1) {
-      collapsed.createDiv({ cls: "novelview-editor-toc-bar" });
-    }
-    this.tocList = this.tocEl.createDiv({ cls: "novelview-editor-toc-list" });
-    this.tocEl.addEventListener("pointerdown", (event) => {
+    setIcon(tocCollapse, "chevrons-up");
+    tocCollapse.addEventListener("pointerdown", (event) => {
       event.preventDefault();
+      event.stopPropagation();
     });
-    this.tocEl.addEventListener("pointerenter", () => {
-      this.tocHovered = true;
-      this.updateTocVisibility();
-    });
-    this.tocEl.addEventListener("pointerleave", () => {
+    tocCollapse.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
       this.tocHovered = false;
       this.updateTocVisibility();
     });
-    this.contentEl.addEventListener("contextmenu", (event) => {
+    const collapsed = this.tocEl.createDiv({
+      cls: "novelview-editor-toc-collapsed",
+    });
+    const tocIcon = collapsed.createSpan({
+      cls: "novelview-editor-toc-icon",
+    });
+    setIcon(tocIcon, "list-tree");
+    this.tocList = this.tocEl.createDiv({ cls: "novelview-editor-toc-list" });
+    this.tocEl.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      const target = event.target as HTMLElement | null;
-      if (!target?.closest(".cm-content")) {
-        return;
-      }
-      this.openSelectionContextMenu(event);
-    }, true);
+      this.openTocMenu();
+    });
+    const headerActions = this.containerEl.querySelector<HTMLElement>(".view-actions");
+    if (headerActions) {
+      headerActions.prepend(this.tocEl);
+    } else {
+      this.contentEl.appendChild(this.tocEl);
+    }
+    if (Platform.isMobile) {
+      this.selectionHandleStart = activeDocument.body.createDiv({
+        cls: "novelview-selection-handle is-start",
+      });
+      this.selectionHandleEnd = activeDocument.body.createDiv({
+        cls: "novelview-selection-handle is-end",
+      });
+      this.selectionHandleStart.addEventListener("pointerdown", (event) => {
+        this.startSelectionHandleDrag("start", event);
+      });
+      this.selectionHandleEnd.addEventListener("pointerdown", (event) => {
+        this.startSelectionHandleDrag("end", event);
+      });
+    }
     this.pendingButton = this.contentEl.createEl("button", {
       cls: "novelview-pending-trigger",
       attr: {
@@ -801,10 +987,15 @@ export class NovelEditorView extends ItemView {
         if (name) {
           event.preventDefault();
           event.stopPropagation();
-          void this.plugin.openSettingKeywordRecord(this.filePath, name);
+          this.plugin.showSettingKeywordCard(keyword);
         }
       }
     });
+    this.registerEvent(this.app.metadataCache.on("changed", (file) => {
+      if (file.path === this.filePath) {
+        this.updateStatusBar();
+      }
+    }));
     this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => {
       if (this.darkRoomMode && leaf && leaf !== this.leaf) {
         void this.app.workspace.revealLeaf(this.leaf);
@@ -877,6 +1068,15 @@ export class NovelEditorView extends ItemView {
     this.editorView = null;
     this.editorHost = null;
     this.chapterTitleEl = null;
+    this.commandBarEl = null;
+    this.commandKeyboardButton = null;
+    this.statusBarEl = null;
+    this.statusWordEl = null;
+    this.statusStateEl = null;
+    this.selectionHandleStart?.remove();
+    this.selectionHandleEnd?.remove();
+    this.selectionHandleStart = null;
+    this.selectionHandleEnd = null;
     this.contentEl.empty();
   }
 
@@ -1291,6 +1491,16 @@ export class NovelEditorView extends ItemView {
             ])),
             keymap.of([...defaultKeymap, ...historyKeymap]),
             EditorView.lineWrapping,
+            EditorView.domEventHandlers({
+              focusin: () => {
+                this.handleMobileEditorFocus();
+                return false;
+              },
+              focusout: () => {
+                this.handleMobileEditorBlur();
+                return false;
+              },
+            }),
             EditorView.updateListener.of((update) => {
               if (this.seamlessController.enabled && update.docChanged) {
                 this.seamlessController.handleDocChanged();
@@ -1304,7 +1514,14 @@ export class NovelEditorView extends ItemView {
                 this.scheduleTocRefresh();
               }
               if (update.docChanged || update.selectionSet) {
+                const selection = update.state.selection.main;
+                if (selection.to - selection.from < update.state.doc.length - 1) {
+                  this.lastMobileCursor = selection.head;
+                }
                 this.updatePendingUi();
+                this.updateCommandBar();
+                this.updateSelectionHandles();
+                this.updateStatusBar();
               }
               if (update.selectionSet && !this.loading) {
                 this.scheduleCursorSave();
@@ -1379,17 +1596,21 @@ export class NovelEditorView extends ItemView {
         });
       }
       this.loadedCursor = true;
+      this.lastMobileCursor = this.editorView.state.selection.main.head;
       this.lastSavedBody = body;
       this.editorView.scrollDOM.addEventListener("scroll", () => {
         this.updateTocVisibility();
         this.updatePendingUi();
+        this.updateSelectionHandles();
         this.handleImmersiveScroll();
       });
       this.applyImmersiveLayout();
       if (this.immersiveMode) {
         this.setImmersiveMode(true);
       }
-      this.editorView.focus();
+      if (!Platform.isMobile) {
+        this.editorView.focus();
+      }
       this.plugin.setNovelEditorFile(file);
       void this.plugin.refreshSettingKeywordIndex();
       this.containerEl.querySelector<HTMLElement>(".view-header-title")
@@ -1398,6 +1619,9 @@ export class NovelEditorView extends ItemView {
       this.updateTabTitle();
       this.renderToc();
       this.updatePendingUi();
+      this.updateCommandBar();
+      this.updateSelectionHandles();
+      this.updateStatusBar();
     } catch (error) {
       console.error("Novel View: standalone editor failed to load", error);
       this.editorHost.empty();
@@ -2012,6 +2236,7 @@ export class NovelEditorView extends ItemView {
       }
     }
     flushSection();
+    this.tocSections = sections;
     toc.toggleClass("is-empty", sections.length === 0);
     for (const section of sections) {
       const item = list.createEl("button", {
@@ -2025,19 +2250,62 @@ export class NovelEditorView extends ItemView {
         );
       }
       item.setText(section.label);
-      item.addEventListener("click", (event) => {
-        event.preventDefault();
-        if (!this.editorView) {
+      item.addEventListener("pointerdown", (event) => {
+        if (event.pointerType === "mouse") {
           return;
         }
-        this.editorView.dispatch({
-          selection: { anchor: section.line },
-          effects: EditorView.scrollIntoView(section.line, { y: "start" }),
-        });
-        this.editorView.focus();
+        event.preventDefault();
+        event.stopPropagation();
+        this.jumpToTocLine(section.line);
+      });
+      item.addEventListener("click", (event) => {
+        event.preventDefault();
+        this.jumpToTocLine(section.line);
       });
     }
     this.updateTocVisibility();
+  }
+
+  /** 在视图栏打开原生目录菜单 */
+  private openTocMenu(): void {
+    if (!this.tocEl || this.tocSections.length === 0) {
+      return;
+    }
+    const menu = new Menu();
+    for (const section of this.tocSections) {
+      const pending = section.color
+        ? PENDING_COLOR_OPTIONS.find((option) => option.color === section.color)
+        : null;
+      menu.addItem((item) => {
+        item
+          .setTitle(`${pending ? `${pending.emoji} ` : ""}${section.label}`)
+          .setIcon(pending ? "square-pen" : "list")
+          .onClick(() => {
+            this.jumpToTocLine(section.line);
+          });
+      });
+    }
+    const rect = this.tocEl.getBoundingClientRect();
+    menu.showAtPosition({
+      x: Math.max(8, Math.min(rect.left, window.innerWidth - 240)),
+      y: Math.min(rect.bottom + 6, window.innerHeight - 320),
+    });
+  }
+
+  /** 跳转到大纲行并同步编辑器焦点 */
+  private jumpToTocLine(line: number): void {
+    if (!this.editorView) {
+      return;
+    }
+    this.editorView.dispatch({
+      selection: { anchor: line },
+      effects: EditorView.scrollIntoView(line, { y: "start" }),
+    });
+    this.editorView.focus();
+    if (window.matchMedia("(hover: none)").matches) {
+      this.tocHovered = false;
+      this.updateTocVisibility();
+    }
   }
 
   /** 按悬停状态切换大纲显隐 */
@@ -2341,58 +2609,210 @@ export class NovelEditorView extends ItemView {
     ));
   }
 
-  /** 为选区弹出编辑上下文菜单 */
-  private openSelectionContextMenu(event: MouseEvent): void {
+  /** 当前选区可用的编辑指令 */
+  private commandActions(): Array<{
+    label: string;
+    icon: string;
+    run: () => void;
+  }> {
     if (!this.editorView) {
-      return;
+      return [];
     }
     const selection = this.editorView.state.selection.main;
     const marks = this.outlineMarksAtSelection();
     if (this.selectionOverlapsPending() && marks.length === 0) {
-      return;
+      return [];
     }
-    const menu = new Menu();
+    const actions: Array<{ label: string; icon: string; run: () => void }> = [];
     if (!selection.empty) {
-      menu.addItem((item) => {
-        item
-          .setTitle("插入引用块")
-          .setIcon("quote")
-          .onClick(() => this.wrapSelectionInQuote());
+      actions.push({
+        label: "插入引用块",
+        icon: "quote",
+        run: () => this.wrapSelectionInQuote(),
       });
     }
     if (!selection.empty || !this.selectionOverlapsPending()) {
-      menu.addItem((item) => {
-        item
-          .setTitle("插入脚注")
-          .setIcon("superscript")
-          .onClick(() => this.insertFootnote());
+      actions.push({
+        label: "插入脚注",
+        icon: "superscript",
+        run: () => this.insertFootnote(),
       });
     }
     if (!selection.empty && !this.selectionOverlapsPending()) {
-      menu.addItem((item) => {
-        item
-          .setTitle("转换成对照组")
-          .setIcon("square-pen")
-          .onClick(() => this.wrapSelectionInPending());
+      actions.push({
+        label: "转换成对照组",
+        icon: "square-pen",
+        run: () => this.wrapSelectionInPending(),
       });
     }
     if (!selection.empty) {
-      menu.addItem((item) => {
-        item
-          .setTitle("添加文字标记")
-          .setIcon("highlighter")
-          .onClick(() => this.addOutlineMark());
+      actions.push({
+        label: "添加文字标记",
+        icon: "highlighter",
+        run: () => this.addOutlineMark(),
       });
     }
     if (marks.length > 0) {
-      menu.addItem((item) => {
-        item
-          .setTitle("移除文字标记")
-          .setIcon("eraser")
-          .onClick(() => this.removeOutlineMarks());
+      actions.push({
+        label: "移除文字标记",
+        icon: "eraser",
+        run: () => this.removeOutlineMarks(),
       });
     }
-    menu.showAtMouseEvent(event);
+    return actions;
+  }
+
+  /** 更新移动端选择文本两端的拖拽浮标 */
+  private updateSelectionHandles(): void {
+    if (!this.selectionHandleStart || !this.selectionHandleEnd) {
+      return;
+    }
+    const view = this.editorView;
+    if (!view || !Platform.isMobile || !view.hasFocus) {
+      this.selectionHandleStart.removeClass("is-visible");
+      this.selectionHandleEnd.removeClass("is-visible");
+      return;
+    }
+    const selection = view.state.selection.main;
+    if (selection.empty) {
+      this.selectionHandleStart.removeClass("is-visible");
+      this.selectionHandleEnd.removeClass("is-visible");
+      return;
+    }
+    const from = view.coordsAtPos(selection.from);
+    const to = view.coordsAtPos(selection.to);
+    if (!from || !to) {
+      return;
+    }
+    this.selectionHandleStart.setCssProps({
+      left: `${from.left - 6}px`,
+      top: `${from.top - 6}px`,
+    });
+    this.selectionHandleEnd.setCssProps({
+      left: `${to.right - 6}px`,
+      top: `${to.bottom - 6}px`,
+    });
+    this.selectionHandleStart.addClass("is-visible");
+    this.selectionHandleEnd.addClass("is-visible");
+  }
+
+  /** 拖拽选择文本开始或结束浮标 */
+  private startSelectionHandleDrag(
+    which: "start" | "end",
+    event: PointerEvent,
+  ): void {
+    const view = this.editorView;
+    if (!view) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const handle = which === "start"
+      ? this.selectionHandleStart
+      : this.selectionHandleEnd;
+    handle?.addClass("is-dragging");
+    const move = (moveEvent: PointerEvent): void => {
+      const pos = view.posAtCoords({
+        x: moveEvent.clientX,
+        y: moveEvent.clientY,
+      });
+      if (pos === null) {
+        return;
+      }
+      const current = view.state.selection.main;
+      const anchor = which === "start" ? current.to : current.from;
+      view.dispatch({
+        selection: { anchor, head: pos },
+        effects: EditorView.scrollIntoView(pos, { y: "nearest" }),
+      });
+    };
+    const finish = (): void => {
+      handle?.removeClass("is-dragging");
+      activeDocument.removeEventListener("pointermove", move);
+      activeDocument.removeEventListener("pointerup", finish);
+      activeDocument.removeEventListener("pointercancel", finish);
+      this.updateSelectionHandles();
+    };
+    activeDocument.addEventListener("pointermove", move);
+    activeDocument.addEventListener("pointerup", finish);
+    activeDocument.addEventListener("pointercancel", finish);
+  }
+
+  /** 编辑当前章节内容梗概 */
+  private openSummaryEditor(): void {
+    if (!this.filePath) {
+      return;
+    }
+    new ArticleSummaryModal(
+      this.app,
+      loadArticleSummary(this.filePath),
+      (value) => {
+        saveArticleSummary(this.filePath, value);
+      },
+    ).open();
+  }
+
+  /** 更新当前章节字数与状态栏 */
+  private updateStatusBar(): void {
+    if (!this.editorView) {
+      return;
+    }
+    const wordEl = this.statusWordEl;
+    const stateEl = this.statusStateEl;
+    if (!wordEl || !stateEl) {
+      return;
+    }
+    const body = this.editorView.state.doc.toString();
+    const file = this.filePath
+      ? this.app.vault.getAbstractFileByPath(this.filePath)
+      : null;
+    const frontmatter = file instanceof TFile
+      ? this.app.metadataCache.getFileCache(file)?.frontmatter
+      : undefined;
+    const status = readChapterStatus(frontmatter);
+    wordEl.setText(`${countNovelCharacters(body).toLocaleString()} 字`);
+    stateEl.setText(CHAPTER_STATUS_LABELS[status]);
+    stateEl.setAttr("data-state", status);
+  }
+
+  /** 根据当前选区刷新指令栏 */
+  private updateCommandBar(): void {
+    const bar = this.commandBarEl;
+    if (!bar) {
+      return;
+    }
+    const actions = this.commandActions();
+    for (const child of [...bar.children]) {
+      if (child !== this.commandKeyboardButton) {
+        child.remove();
+      }
+    }
+    for (const action of actions) {
+      const button = bar.createEl("button", {
+        cls: "novelview-editor-command-button",
+        attr: {
+          type: "button",
+          "aria-label": action.label,
+          title: action.label,
+        },
+      });
+      setIcon(button, action.icon);
+      button.addEventListener("pointerdown", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      });
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        action.run();
+        this.updateCommandBar();
+      });
+    }
+    bar.toggleClass("is-empty", actions.length === 0);
+    bar.toggleClass(
+      "has-selection",
+      Boolean(this.editorView && !this.editorView.state.selection.main.empty),
+    );
   }
 
   /** 生成不重复的对照组标题 */

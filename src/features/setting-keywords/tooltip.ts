@@ -22,6 +22,8 @@ export interface SettingKeywordHost {
   ): TFile[];
   /** 返回详情文件的展示标签 */
   getSettingRecordDetailLabel(keyword: string, file: TFile): string;
+  /** 在 MainArea 打开关键词记录的详细卡片 */
+  openSettingRecordDetail(entry: SettingKeywordEntry): void;
 }
 
 const HIDE_DELAY = 180;
@@ -137,6 +139,17 @@ export class SettingKeywordTooltipController {
       const details = root
         ? this.host.getSettingRecordDetailFiles(root, entry.group, entry.keyword)
         : [];
+      const detailButton = tooltip.createEl("button", {
+        cls: "novelview-setting-keyword-tooltip-detail-button",
+        text: "详细",
+        attr: { type: "button" },
+      });
+      detailButton.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this.hide();
+        this.host.openSettingRecordDetail(entry);
+      });
       if (details.length > 0) {
         tooltip.createDiv({
           cls: "novelview-setting-keyword-tooltip-divider",

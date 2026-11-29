@@ -11,6 +11,7 @@ import {
 import { CHAPTER_STATUS_LABELS } from "../../core/model/chapter-status";
 import type { NovelGroupInfo } from "../../core/model/novel-config";
 import { ArticleGroupModal } from "./article-group-modal";
+import { VolumeEditModal } from "./volume-edit-modal";
 import type { NovelArticleGroup } from "../../core/model/novel-config";
 import type NovelViewPlugin from "../../main";
 
@@ -720,13 +721,11 @@ export class NovelArticleListView extends ItemView {
       },
     });
     row.setAttr("draggable", String(!Platform.isMobile));
-    row.addEventListener("mouseenter", () => {
-      if (this.dragPayload) {
-        return;
-      }
+    row.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
       void this.showVolumeTooltip(row, model.folderPath, volume);
     });
-    row.addEventListener("mouseleave", () => this.hideVolumeTooltip());
     const icon = row.createSpan({ cls: "novelview-article-row-icon" });
     icon.setAttr("aria-hidden", "true");
     setIcon(icon, expanded ? "chevron-down" : "chevron-right");
@@ -1020,11 +1019,18 @@ export class NovelArticleListView extends ItemView {
     volume: VolumeEntry,
   ): Promise<void> {
     this.hideVolumeTooltip();
-    const tooltip = createDiv({ cls: "novelview-volume-tooltip" });
-    tooltip.createDiv({
+    const tooltip = createDiv({ cls: "novelview-volume-tooltip is-card" });
+    const header = tooltip.createDiv({ cls: "novelview-volume-tooltip-header" });
+    header.createDiv({
       cls: "novelview-volume-tooltip-name",
       text: volume.name,
     });
+    const close = header.createEl("button", {
+      cls: "novelview-volume-tooltip-close",
+      attr: { type: "button", "aria-label": "关闭卷描述" },
+    });
+    setIcon(close, "x");
+    close.addEventListener("click", () => this.hideVolumeTooltip());
     const body = tooltip.createDiv({ cls: "novelview-volume-tooltip-body" });
     const text = body.createDiv({ cls: "novelview-volume-tooltip-text" });
     const cover = body.createDiv({ cls: "novelview-volume-tooltip-cover" });
@@ -1046,6 +1052,57 @@ export class NovelArticleListView extends ItemView {
     } else {
       setIcon(cover, "image");
     }
+    const actions = tooltip.createDiv({ cls: "novelview-volume-tooltip-actions" });
+    const makeAction = (label: string, icon: string, run: () => void): void => {
+      const button = actions.createEl("button", {
+        cls: "novelview-volume-tooltip-action",
+        attr: { type: "button", "aria-label": label, title: label },
+      });
+      setIcon(button, icon);
+      button.createSpan({ text: label });
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        run();
+      });
+    };
+    makeAction("新建文章", "file-plus", () => {
+      this.hideVolumeTooltip();
+      void this.plugin.createArticleInFolder(
+        folderPath,
+        volume.path,
+        "无标题",
+      ).then(() => this.scheduleRefresh());
+    });
+    makeAction("编辑", "pencil", () => {
+      this.hideVolumeTooltip();
+      new VolumeEditModal(this.app, {
+        folderPath,
+        volume: volume.name,
+        description: meta.description,
+        coverUrl,
+        onSave: (description) => {
+          void this.plugin.updateVolumeMeta(folderPath, volume.name, {
+            description,
+          }).then(() => this.scheduleRefresh());
+        },
+        onPickCover: () => {
+          void this.plugin.editNovelVolumeCover(
+            folderPath,
+            volume.name,
+          ).then(() => this.scheduleRefresh());
+        },
+      }).open();
+    });
+    makeAction("导出本卷", "download", () => {
+      this.hideVolumeTooltip();
+      void this.plugin.exportVolumeTarget({
+        kind: "volume",
+        path: volume.path,
+        title: volume.name,
+        level: "volume",
+      });
+    });
     const rect = anchor.getBoundingClientRect();
     const width = tooltip.offsetWidth;
     const height = tooltip.offsetHeight;

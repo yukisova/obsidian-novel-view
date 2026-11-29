@@ -3,7 +3,7 @@
  * 从 main.ts 迁出（D8 收尾）。
  */
 
-import { Notice, TFolder, WorkspaceLeaf } from "obsidian";
+import { Notice, Platform, TFolder, WorkspaceLeaf } from "obsidian";
 import { SettingCollectionIndex } from "../../core/model/setting-collection";
 import { joinVaultPath } from "../../core/model/novel-config";
 import { NOVEL_EDITOR_VIEW_TYPE, NovelEditorView } from "../novel-editor/novel-editor-view";
@@ -54,14 +54,22 @@ export async function openSettingCollection(host: SettingNavigationHost, folderP
       return;
     }
     await host.ensureSettingCollection(settingFolder.path);
+    const mobile = Platform.isMobile;
+    const existingMain = host.app.workspace.getLeavesOfType(
+      SETTING_COLLECTION_VIEW_TYPE,
+    ).find((candidate) => !candidate.view.containerEl.closest(
+      ".workspace-split.mod-left-split, .workspace-split.mod-right-split",
+    ));
     const rightLeaf = host.app.workspace.getLeavesOfType(
       SETTING_COLLECTION_VIEW_TYPE,
     ).find((candidate) => Boolean(
       candidate.view.containerEl.closest(".workspace-split.mod-right-split"),
     ));
-    const leaf = rightLeaf
-      ?? host.app.workspace.getRightLeaf(false)
-      ?? host.app.workspace.getRightLeaf(true);
+    const leaf = mobile
+      ? existingMain ?? host.app.workspace.getLeaf("tab")
+      : rightLeaf
+        ?? host.app.workspace.getRightLeaf(false)
+        ?? host.app.workspace.getRightLeaf(true);
     if (!leaf) {
       new Notice("Novel View：无法打开设定集。");
       return;
@@ -72,13 +80,21 @@ export async function openSettingCollection(host: SettingNavigationHost, folderP
       active: true,
     });
     await host.app.workspace.revealLeaf(leaf);
-    if (focus && leaf.view instanceof SettingCollectionView) {
-      leaf.view.focusRecord(focus.group, focus.tag, focus.keyword);
-      await leaf.view.revealRecordDetail(
-        focus.group,
-        focus.tag,
-        focus.keyword,
-      );
+    if (leaf.view instanceof SettingCollectionView) {
+      // 视图可能是复用的 DeferredView，setViewState 后内容区尚未连接，
+      // 需要在 reveal 完成后主动刷新一次。
+      for (let attempt = 0; attempt < 3 && !leaf.view.contentEl.isConnected; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
+      await leaf.view.refresh();
+      if (focus) {
+        leaf.view.focusRecord(focus.group, focus.tag, focus.keyword);
+        await leaf.view.revealRecordDetail(
+          focus.group,
+          focus.tag,
+          focus.keyword,
+        );
+      }
     }
   
 }
